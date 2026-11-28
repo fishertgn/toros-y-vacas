@@ -343,48 +343,59 @@ const targetOf = cid => seat(cid, off());     // a quién pregunta
 const guesserOf = cid => seat(cid, -off());   // quién le pregunta
 const arrow = () => room.dir === 'izq' ? '←' : '→';
 
-// ---------- Conexión (PeerJS; ?prueba usa BroadcastChannel para probar en un solo navegador) ----------
-const TEST = TESTID !== null;
-let peer = null, hostConn = null, retryTimer = null;
-function loadPeerJS() {
-  if (window.Peer) return Promise.resolve();
+// ---------- Conexión: mensajería MQTT por internet (o BroadcastChannel con ?prueba) ----------
+const QS = new URLSearchParams(location.search);
+const TEST = TESTID !== null && !QS.get('broker');
+const BROKERS = QS.get('broker') ? [QS.get('broker')] : ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt', 'wss://test.mosquitto.org:8081'];
+const MQTT_LIB = QS.get('lib') || 'https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js';
+let bus = null, brokerIdx = 0, beat = null, retryTimer = null, helloTimer = null, lastHost = 0;
+const lastSeen = {};
+function loadLib(src) {
+  if (window.mqtt) return Promise.resolve();
   return new Promise((res, rej) => {
     const s = document.createElement('script');
-    s.src = 'https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js';
-    s.onload = res; s.onerror = () => rej(new Error('net'));
+    s.src = src; s.onload = res; s.onerror = () => rej(new Error('net'));
     document.head.append(s);
   });
 }
-const wrap = c => ({
-  send: o => { try { if (c.open) c.send(o); } catch {} },
-  onData(f) { c.on('data', f); }, onClose(f) { c.on('close', f); c.on('error', f); },
-  close() { try { c.close(); } catch {} }
-});
-function bcHost(code, onConn, onReady) {
-  const ch = new BroadcastChannel('tyv-' + code), conns = {};
-  ch.onmessage = e => {
-    const m = e.data; if (m.to !== 'host') return;
-    if (m.k === 'open') {
-      const c = {send: o => ch.postMessage({to: m.from, k: 'data', d: o}), onData(f) { this._d = f; }, onClose(f) { this._c = f; }, close() {}};
-      conns[m.from] = c; onConn(c); ch.postMessage({to: m.from, k: 'ack'});
-    } else if (m.k === 'data') conns[m.from]?._d?.(m.d);
-    else if (m.k === 'close') conns[m.from]?._c?.();
+// bus: {pub(topic, obj), end()} — topics relativos a la sala
+function openBus(base, subs, onMsg, onUp, onDown, will) {
+  if (TEST) {
+    const ch = new BroadcastChannel('tyv-bus');
+    ch.onmessage = e => { const {topic, data} = e.data; if (topic.startsWith(base) && subs.includes(topic.slice(base.length))) onMsg(topic.slice(base.length), data); };
+    setTimeout(onUp, 0);
+    return {pub(t, o) { ch.postMessage({topic: base + t, data: o}); }, end() { if (will) ch.postMessage({topic: base + will.t, data: will.o}); ch.close(); }};
+  }
+  let client = null, up = false, ended = false, connTimer = null;
+  const api = {
+    pub(t, o) { try { client?.publish(base + t, JSON.stringify(o), {qos: 1}); } catch {} },
+    end() { ended = true; clearTimeout(connTimer); try { if (will) client?.publish(base + will.t, JSON.stringify(will.o), {qos: 1}); client?.end(false); } catch {} }
   };
-  setTimeout(onReady, 0);
-  return {destroy() { ch.close(); }};
+  const start = () => {
+    if (ended) return;
+    const url = BROKERS[brokerIdx % BROKERS.length];
+    client = mqtt.connect(url, {
+      clientId: 'tyv_' + rid(12), clean: true, keepalive: 20, reconnectPeriod: 3000, connectTimeout: 8000,
+      will: will ? {topic: base + will.t, payload: JSON.stringify(will.o), qos: 1, retain: false} : undefined
+    });
+    connTimer = setTimeout(() => { if (!up && !ended) { try { client.end(true); } catch {} brokerIdx++; start(); } }, 10000);
+    client.on('connect', () => {
+      up = true; clearTimeout(connTimer);
+      client.subscribe(subs.map(s => base + s), {qos: 1});
+      onUp();
+    });
+    client.on('message', (topic, payload) => { try { onMsg(topic.slice(base.length), JSON.parse(payload.toString())); } catch {} });
+    client.on('offline', () => { if (!ended) onDown(); });
+    client.on('close', () => { if (!ended && up) onDown(); });
+  };
+  loadLib(MQTT_LIB).then(start).catch(() => { onDown(true); retryTimer = setTimeout(() => { if (!ended) loadLib(MQTT_LIB).then(start).catch(() => onDown(true)); }, 5000); });
+  return api;
 }
-function bcClient(code, onOpen) {
-  const id = rid(6), ch = new BroadcastChannel('tyv-' + code);
-  const c = {send: o => ch.postMessage({to: 'host', from: id, k: 'data', d: o}), onData(f) { this._d = f; }, onClose(f) { this._c = f; }, close() { ch.postMessage({to: 'host', from: id, k: 'close'}); ch.close(); }};
-  ch.onmessage = e => { const m = e.data; if (m.to !== id) return; if (m.k === 'ack') onOpen(c); else if (m.k === 'data') c._d?.(m.d); };
-  ch.postMessage({to: 'host', from: id, k: 'open'});
-  return {destroy() { c.close(); }};
-}
+const roomBase = code => 'torosyvacas/fishertgn/v2/' + code;
 function disconnect() {
-  clearTimeout(retryTimer);
-  try { hostConn?.close(); } catch {}
-  try { peer?.destroy(); } catch {}
-  peer = null; hostConn = null; H = null;
+  clearTimeout(retryTimer); clearTimeout(helloTimer); clearInterval(beat);
+  try { bus?.end(); } catch {}
+  bus = null; H = null; joined = false;
 }
 
 // ---------- Anfitrión ----------
@@ -396,41 +407,36 @@ function hostOpen(fresh) {
   room = saved || {code, host: me.cid, players: [{cid: me.cid, name: me.name}], dir: 'der', len: 4, repeat: false, turns: true, scores: {}, games: 0, phase: 'lobby', gameId: null, ready: [], turn: null, winner: null, last: null};
   room.online = {[me.cid]: true};
   const mine = room.players.find(p => p.cid === me.cid); if (mine) mine.name = me.name;
-  const onConn = conn => {
-    conn.onData(msg => hostHandle(msg, conn));
-    conn.onClose(() => {
-      const cid = conn.cid;
-      if (cid && H?.conns[cid] === conn) { delete H.conns[cid]; room.online[cid] = false; broadcast(); }
-    });
-  };
-  const ready = () => { netMsg = ''; broadcast(); };
-  if (TEST) { peer = bcHost(code, onConn, ready); return; }
   netMsg = 'Abriendo la sala…'; render();
-  loadPeerJS().then(() => {
-    peer = new Peer(PREFIX + code);
-    peer.on('open', ready);
-    peer.on('connection', c => c.on('open', () => onConn(wrap(c))));
-    peer.on('disconnected', () => { netMsg = 'Reconectando la sala…'; render(); setTimeout(() => { try { peer.reconnect(); } catch {} }, 1500); });
-    peer.on('error', e => {
-      if (e.type === 'unavailable-id') {
-        if (fresh) { session.code = newCode(); saveSession(); disconnect(); hostOpen(true); }
-        else { netMsg = 'Recuperando la sala…'; render(); disconnect(); retryTimer = setTimeout(() => hostOpen(false), 4000); }
-      } else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
-        netMsg = 'Sin conexión a internet. Reintentando…'; render();
-        disconnect(); retryTimer = setTimeout(() => hostOpen(false), 4000);
-      }
-    });
-  }).catch(() => { netMsg = 'No hay internet. Reintentando…'; render(); retryTimer = setTimeout(() => hostOpen(false), 5000); });
+  bus = openBus(roomBase(code), ['/up'], (topic, data) => {
+    const from = data?.from, m = data?.m;
+    if (!from || !m || from === me.cid) return;
+    lastSeen[from] = Date.now();
+    const conn = H.conns[from] || (H.conns[from] = {cid: null, send: o => bus?.pub('/to/' + from, o)});
+    if (m.t === 'bye') { if (room.online[from]) { room.online[from] = false; broadcast(); } return; }
+    const known = idx(from) >= 0;
+    if (known) { conn.cid = from; if (!room.online[from]) { room.online[from] = true; if (m.t !== 'hello') broadcast(); } }
+    if (m.t === 'ping') { if (!known) conn.send({t: 'who'}); return; }
+    hostHandle(m, conn);
+  }, () => { netMsg = ''; broadcast(); bus?.pub('/all', {t: 'who'}); }, offline => { netMsg = offline ? 'No hay internet. Reintentando…' : 'Reconectando la sala…'; render(); });
+  clearInterval(beat);
+  beat = setInterval(() => {
+    if (!bus || !room) return;
+    bus.pub('/all', {t: 'ping'});
+    let changed = false;
+    for (const p of room.players) if (p.cid !== me.cid && room.online[p.cid] && Date.now() - (lastSeen[p.cid] || 0) > 35000) { room.online[p.cid] = false; changed = true; }
+    if (changed) broadcast();
+  }, 10000);
 }
 function broadcast() {
   store.set('tyv-host-' + room.code, {...room, online: {}});
-  const st = {t: 'state', room};
-  for (const c of Object.values(H.conns)) c.send(st);
+  bus?.pub('/all', {t: 'state', room});
   onState(room);
 }
 function deliver(cid, msg) { if (cid === me.cid) clientHandle(msg); else H.conns[cid]?.send(msg); }
 function hostHandle(msg, conn) {
   if (msg.t === 'hello') {
+    if (!conn) return;
     let p = room.players.find(x => x.cid === msg.cid);
     if (!p) {
       if (room.phase === 'secret' || room.phase === 'play') { conn.send({t: 'reject', text: 'La partida ya ha empezado. Entra cuando termine.'}); return; }
@@ -439,7 +445,6 @@ function hostHandle(msg, conn) {
     }
     p.name = String(msg.name || p.name).slice(0, 14);
     conn.cid = msg.cid;
-    if (H.conns[msg.cid] && H.conns[msg.cid] !== conn) H.conns[msg.cid].close();
     H.conns[msg.cid] = conn; room.online[msg.cid] = true;
     broadcast(); return;
   }
@@ -458,7 +463,6 @@ function hostHandle(msg, conn) {
     if (room.phase !== 'play' || msg.gameId !== room.gameId) return;
     if (room.turns && room.turn !== from) { deliver(from, {t: 'error', text: `Aún no te toca: es el turno de ${nameOf(room.turn)}.`}); return; }
     const to = targetOf(from);
-    if (to !== me.cid && !H.conns[to]) { deliver(from, {t: 'error', text: `${nameOf(to)} no está conectado ahora mismo.`}); return; }
     deliver(to, {t: 'guess', gameId: room.gameId, from, guess: msg.guess});
   } else if (msg.t === 'answer') {
     if (room.phase !== 'play' || msg.gameId !== room.gameId || guesserOf(from) !== msg.to) return;
@@ -490,38 +494,39 @@ const hostAct = {
 };
 
 // ---------- Jugador ----------
+let joined = false;
 function clientOpen() {
   const code = session.code;
   const fail = text => { netMsg = text; render(); };
-  const onOpen = conn => {
-    hostConn = conn; netMsg = '';
-    conn.onData(clientHandle);
-    conn.onClose(() => { if (hostConn !== conn) return; hostConn = null; fail('Se ha perdido la conexión con la sala. Reintentando…'); retry(); });
-    conn.send({t: 'hello', cid: me.cid, name: me.name});
-  };
-  const retry = () => { clearTimeout(retryTimer); retryTimer = setTimeout(() => { if (session && !session.host) { disconnect(); clientOpen(); } }, 3500); };
-  if (TEST) {
-    peer = bcClient(code, onOpen);
-    retryTimer = setTimeout(() => { if (!hostConn) { fail(`No encuentro la sala ${code}. Reintentando…`); retry(); } }, 2500);
-    return;
-  }
-  loadPeerJS().then(() => {
-    peer = new Peer();
-    peer.on('open', () => {
-      const c = peer.connect(PREFIX + code, {reliable: true});
-      c.on('open', () => onOpen(wrap(c)));
-      setTimeout(() => { if (!hostConn) { fail(`No encuentro la sala ${code}. ¿Está abierta en el móvil de quien la creó? Reintentando…`); retry(); } }, 7000);
-    });
-    peer.on('error', e => {
-      if (e.type === 'peer-unavailable') fail(`No encuentro la sala ${code}. ¿Está abierta en el móvil de quien la creó? Reintentando…`);
-      else fail('Problema de conexión. Reintentando…');
-      retry();
-    });
-  }).catch(() => { fail('No hay internet. Reintentando…'); retry(); });
+  joined = false;
+  const hello = () => bus?.pub('/up', {from: me.cid, m: {t: 'hello', cid: me.cid, name: me.name}});
+  bus = openBus(roomBase(code), ['/all', '/to/' + me.cid], (topic, m) => {
+    lastHost = Date.now();
+    if (topic === '/all' && m.t === 'ping') { if (!joined) hello(); else if (netMsg) { netMsg = ''; render(); } return; }
+    if (m.t === 'who') { hello(); return; }
+    if (m.t === 'state') {
+      if (!m.room.players.some(p => p.cid === me.cid)) { if (!joined) hello(); return; }
+      if (!joined) { joined = true; clearTimeout(helloTimer); }
+      netMsg = '';
+    }
+    clientHandle(m);
+  }, () => {
+    netMsg = '';
+    hello();
+    clearTimeout(helloTimer);
+    const again = n => { helloTimer = setTimeout(() => { if (joined || !bus) return; if (n >= 2) fail(`No encuentro la sala ${code}. ¿Está abierta en el móvil de quien la creó? Sigo buscando…`); hello(); again(n + 1); }, 3000); };
+    again(0);
+  }, offline => fail(offline ? 'No hay internet. Reintentando…' : 'Reconectando…'), {t: '/up', o: {from: me.cid, m: {t: 'bye'}}});
+  clearInterval(beat);
+  beat = setInterval(() => {
+    if (!bus) return;
+    bus.pub('/up', {from: me.cid, m: {t: 'ping'}});
+    if (joined && Date.now() - lastHost > 35000) fail(`No hay noticias de ${nameOf(room?.host)} (quien creó la sala). ¿Tiene la página abierta?`);
+  }, 10000);
 }
 function send(msg) {
   if (session?.host) hostHandle(msg, null);
-  else if (hostConn) hostConn.send(msg);
+  else if (bus && joined) bus.pub('/up', {from: me.cid, m: msg});
   else { alertMsg = 'Sin conexión con la sala ahora mismo.'; render(); return false; }
   return true;
 }
