@@ -172,6 +172,7 @@ dialog p{color:var(--muted);margin:6px 0 12px}
       </div>
       <p class="alert" id="h-alert" role="alert"></p>
       <p class="muted" style="text-align:center">¿Sin internet? <a href="a-mano.html">Jugar apuntando a mano</a></p>
+      <p class="muted" style="text-align:center;font-size:12px">Versión 3</p>
     </div>
   </section>
 
@@ -180,6 +181,7 @@ dialog p{color:var(--muted);margin:6px 0 12px}
     <div class="card stack" style="margin-top:20px;text-align:center">
       <h2 id="c-title">Conectando<span class="dots"></span></h2>
       <p class="muted" id="c-text"></p>
+      <p class="muted" id="c-net" style="font-size:12px"></p>
       <button id="c-cancel">Cancelar</button>
     </div>
   </section>
@@ -191,6 +193,7 @@ dialog p{color:var(--muted);margin:6px 0 12px}
         <p class="muted" style="margin:0">Código de la sala</p>
         <div class="code" id="l-code"></div>
         <button class="link" id="l-share">Compartir enlace para entrar</button>
+        <p class="muted" id="l-net" style="font-size:12px;margin:2px 0 0"></p>
       </div>
       <div class="card">
         <div class="dtitle" style="font-size:16px">La rueda <span class="muted" id="l-count"></span></div>
@@ -346,52 +349,68 @@ const arrow = () => room.dir === 'izq' ? '←' : '→';
 // ---------- Conexión: mensajería MQTT por internet (o BroadcastChannel con ?prueba) ----------
 const QS = new URLSearchParams(location.search);
 const TEST = TESTID !== null && !QS.get('broker');
-const BROKERS = QS.get('broker') ? [QS.get('broker')] : ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt', 'wss://test.mosquitto.org:8081'];
-const MQTT_LIB = QS.get('lib') || 'https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js';
-let bus = null, brokerIdx = 0, beat = null, retryTimer = null, helloTimer = null, lastHost = 0;
+const BROKERS = QS.get('broker') ? QS.get('broker').split(',') : ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt', 'wss://mqtt.eclipseprojects.io:443/mqtt', 'wss://test.mosquitto.org:8081'];
+const MQTT_LIBS = QS.get('lib') ? [QS.get('lib')] : ['https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js', 'https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js'];
+const VERSION = 3;
+let bus = null, beat = null, retryTimer = null, helloTimer = null, lastHost = 0;
 const lastSeen = {};
-function loadLib(src) {
-  if (window.mqtt) return Promise.resolve();
+function loadScript(src) {
   return new Promise((res, rej) => {
     const s = document.createElement('script');
-    s.src = src; s.onload = res; s.onerror = () => rej(new Error('net'));
+    s.src = src; s.onload = res; s.onerror = () => { s.remove(); rej(new Error('net')); };
     document.head.append(s);
   });
 }
-// bus: {pub(topic, obj), end()} — topics relativos a la sala
+async function loadLib() {
+  if (window.mqtt) return;
+  for (const src of MQTT_LIBS) { try { await loadScript(src); if (window.mqtt) return; } catch {} }
+  throw new Error('net');
+}
+// bus: {pub(topic, obj), end(), up()} — se conecta a varios servidores a la vez y descarta duplicados
 function openBus(base, subs, onMsg, onUp, onDown, will) {
   if (TEST) {
     const ch = new BroadcastChannel('tyv-bus');
     ch.onmessage = e => { const {topic, data} = e.data; if (topic.startsWith(base) && subs.includes(topic.slice(base.length))) onMsg(topic.slice(base.length), data); };
     setTimeout(onUp, 0);
-    return {pub(t, o) { ch.postMessage({topic: base + t, data: o}); }, end() { if (will) ch.postMessage({topic: base + will.t, data: will.o}); ch.close(); }};
+    return {pub(t, o) { ch.postMessage({topic: base + t, data: o}); }, end() { if (will) ch.postMessage({topic: base + will.t, data: will.o}); ch.close(); }, up: () => 1, total: 1};
   }
-  let client = null, up = false, ended = false, connTimer = null;
+  const clients = [], seen = new Set();
+  let ended = false;
+  const willPayload = will ? JSON.stringify({i: rid(10), d: will.o}) : null;
+  const upCount = () => clients.filter(c => c.connected).length;
   const api = {
-    pub(t, o) { try { client?.publish(base + t, JSON.stringify(o), {qos: 1}); } catch {} },
-    end() { ended = true; clearTimeout(connTimer); try { if (will) client?.publish(base + will.t, JSON.stringify(will.o), {qos: 1}); client?.end(false); } catch {} }
+    pub(t, o) { const p = JSON.stringify({i: rid(10), d: o}); for (const c of clients) if (c.connected) { try { c.publish(base + t, p, {qos: 0}); } catch {} } },
+    end() { ended = true; for (const c of clients) { try { if (willPayload && c.connected) c.publish(base + will.t, willPayload, {qos: 0}); c.end(false); } catch {} } },
+    up: upCount, total: BROKERS.length
   };
   const start = () => {
-    if (ended) return;
-    const url = BROKERS[brokerIdx % BROKERS.length];
-    client = mqtt.connect(url, {
-      clientId: 'tyv_' + rid(12), clean: true, keepalive: 20, reconnectPeriod: 3000, connectTimeout: 8000,
-      will: will ? {topic: base + will.t, payload: JSON.stringify(will.o), qos: 1, retain: false} : undefined
-    });
-    connTimer = setTimeout(() => { if (!up && !ended) { try { client.end(true); } catch {} brokerIdx++; start(); } }, 10000);
-    client.on('connect', () => {
-      up = true; clearTimeout(connTimer);
-      client.subscribe(subs.map(s => base + s), {qos: 1});
-      onUp();
-    });
-    client.on('message', (topic, payload) => { try { onMsg(topic.slice(base.length), JSON.parse(payload.toString())); } catch {} });
-    client.on('offline', () => { if (!ended) onDown(); });
-    client.on('close', () => { if (!ended && up) onDown(); });
+    for (const url of BROKERS) {
+      if (ended) return;
+      let c;
+      try {
+        c = mqtt.connect(url, {
+          clientId: 'tyv_' + rid(12), clean: true, keepalive: 20, reconnectPeriod: 4000, connectTimeout: 10000,
+          will: willPayload ? {topic: base + will.t, payload: willPayload, qos: 0, retain: false} : undefined
+        });
+      } catch { continue; }
+      clients.push(c);
+      c.on('connect', () => { c.subscribe(subs.map(s => base + s), {qos: 0}); onUp(); });
+      c.on('message', (topic, payload) => {
+        try {
+          const {i, d} = JSON.parse(payload.toString());
+          if (seen.has(i)) return;
+          seen.add(i); if (seen.size > 1500) seen.clear();
+          onMsg(topic.slice(base.length), d);
+        } catch {}
+      });
+      const down = () => { if (!ended) { if (!upCount()) onDown(); else render(); } };
+      c.on('offline', down); c.on('close', down); c.on('error', () => {});
+    }
   };
-  loadLib(MQTT_LIB).then(start).catch(() => { onDown(true); retryTimer = setTimeout(() => { if (!ended) loadLib(MQTT_LIB).then(start).catch(() => onDown(true)); }, 5000); });
+  loadLib().then(start).catch(() => { onDown(true); retryTimer = setTimeout(() => { if (!ended) loadLib().then(start).catch(() => onDown(true)); }, 5000); });
   return api;
 }
-const roomBase = code => 'torosyvacas/fishertgn/v2/' + code;
+const roomBase = code => 'torosyvacas/fishertgn/v3/' + code;
 function disconnect() {
   clearTimeout(retryTimer); clearTimeout(helloTimer); clearInterval(beat);
   try { bus?.end(); } catch {}
@@ -511,7 +530,7 @@ function clientOpen() {
     }
     clientHandle(m);
   }, () => {
-    netMsg = '';
+    netMsg = ''; render();
     hello();
     clearTimeout(helloTimer);
     const again = n => { helloTimer = setTimeout(() => { if (joined || !bus) return; if (n >= 2) fail(`No encuentro la sala ${code}. ¿Está abierta en el móvil de quien la creó? Sigo buscando…`); hello(); again(n + 1); }, 3000); };
@@ -605,8 +624,10 @@ function keypadHtml(len, repeat) {
   const slots = Array.from({length: len}, (_, i) => `<div class="slot ${i === value.length ? 'next' : ''}">${value[i] ?? ''}</div>`).join('');
   return `<div class="slots" style="grid-template-columns:repeat(${len},minmax(0,1fr))">${slots}</div><div class="keypad">${keys}</div>`;
 }
+const netLine = () => `Versión ${VERSION} · ${bus ? `conectado a ${bus.up()} de ${bus.total} servidores` : 'sin conexión'}`;
 function render() {
   $('net').textContent = netMsg;
+  $('l-net').textContent = $('c-net').textContent = netLine();
   const inRoom = !!(session && room);
   $('score').hidden = $('open-menu').hidden = !inRoom;
   if (!session) {
