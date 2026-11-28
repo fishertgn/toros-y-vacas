@@ -119,6 +119,13 @@ dialog p{color:var(--muted);margin:6px 0 12px}
 .center svg{width:84px;height:84px}
 .bt{font-weight:800;color:#13843f}.ct{font-weight:800;color:#8a5a00}
 .fx{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:50}
+.bloc-btn{background:#fff7d6;border:1px solid #f1d77a;color:#6b4e00;border-radius:16px;min-height:32px;padding:2px 10px;font-size:13px;font-weight:700}
+.bloc-list{list-style:none;margin:0 0 8px;padding:0;display:flex;flex-direction:column;gap:6px}
+.bloc-list li{display:flex;align-items:center;gap:8px;background:#fffbea;border:1px solid #f4e3a3;border-radius:12px;padding:6px 8px}
+.bloc-list .num{font:700 22px "JetBrains Mono",monospace;letter-spacing:.12em;flex:1}
+.bloc-list button{min-height:40px}
+.bloc-list li.empty{display:block;background:none;border:0;color:var(--muted);font-size:14px;text-align:center}
+.memo{font:inherit;font-size:16px;width:100%;min-height:110px;border:1px solid #f1d77a;border-radius:12px;padding:10px;background:repeating-linear-gradient(#fffdf3 0 27px,#f3e6b3 27px 28px);line-height:28px;color:var(--ink);resize:vertical}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:no-preference){.pop{animation:pop .3s ease-out}@keyframes pop{0%{transform:translateY(5px);opacity:0}100%{transform:none;opacity:1}}}
 </style>
@@ -172,7 +179,7 @@ dialog p{color:var(--muted);margin:6px 0 12px}
       </div>
       <p class="alert" id="h-alert" role="alert"></p>
       <p class="muted" style="text-align:center">¿Sin internet? <a href="a-mano.html">Jugar apuntando a mano</a></p>
-      <p class="muted" style="text-align:center;font-size:12px">Versión 3</p>
+      <p class="muted" style="text-align:center;font-size:12px">Versión 4</p>
     </div>
   </section>
 
@@ -227,7 +234,7 @@ dialog p{color:var(--muted);margin:6px 0 12px}
     <p class="turn" id="turn"></p>
     <p class="feed" id="feed" aria-live="polite"></p>
     <section class="hist">
-      <div class="hhead"><span id="h-title"></span><span id="h-info"></span></div>
+      <div class="hhead"><span id="h-title"></span><span style="display:flex;gap:8px;align-items:center"><span id="h-info"></span><button type="button" class="bloc-btn" id="bloc-open">Bloc</button></span></div>
       <ol class="rows" id="rows" aria-live="polite"></ol>
       <div class="notes" id="notes" aria-label="Notas de cifras"></div>
     </section>
@@ -250,6 +257,16 @@ dialog p{color:var(--muted);margin:6px 0 12px}
   </div>
   <p><span class="bt">Toro</span>: cifra correcta en su sitio. <span class="ct">Vaca</span>: está en el número, pero en otro sitio. Con cifras repetidas cuenta cada cifra del número secreto: con 3455, el intento 1257 da 1 toro y 1 vaca. Tu número nunca sale de tu móvil: tu móvil contesta solo a quien te pregunta. Toca una casilla de tus intentos para pintarla tú.</p>
   <button id="m-close" style="width:100%">Cerrar</button>
+</dialog>
+
+<dialog id="bloc">
+  <h2>Bloc de notas</h2>
+  <p>Apunta los números que piensas probar. Toca «Usar» para pasarlo al teclado.</p>
+  <ol class="bloc-list" id="bloc-list"></ol>
+  <div class="row2"><label class="field">Apuntar número <input class="codein" id="bloc-in" inputmode="numeric" autocomplete="off" style="letter-spacing:.15em"></label><button type="button" id="bloc-add" style="min-height:48px">Apuntar</button></div>
+  <p class="alert" id="bloc-alert"></p>
+  <label class="field" style="margin-top:10px">Notas <textarea class="memo" id="bloc-memo" placeholder="Por ejemplo: el 7 seguro que está, el 0 no…"></textarea></label>
+  <button id="bloc-close" style="width:100%;margin-top:10px">Cerrar</button>
 </dialog>
 
 <dialog id="dlg" class="center">
@@ -332,7 +349,7 @@ let game = null;           // datos de esta partida en mi móvil (mi número, mi
 let netMsg = '';
 let view = 'su', value = '', show = false, alertMsg = '', waitTimer = null;
 
-const loadGame = id => Object.assign({id, secret: '', mine: [], theirs: [], notes: Array(10).fill(0), waiting: false}, store.get('tyv-game-' + id, {}));
+const loadGame = id => Object.assign({id, secret: '', mine: [], theirs: [], notes: Array(10).fill(0), waiting: false, bloc: [], memo: ''}, store.get('tyv-game-' + id, {}));
 const saveGame = () => game && store.set('tyv-game-' + game.id, game);
 const saveSession = () => session ? store.set('tyv-session', session) : store.del('tyv-session');
 
@@ -351,7 +368,7 @@ const QS = new URLSearchParams(location.search);
 const TEST = TESTID !== null && !QS.get('broker');
 const BROKERS = QS.get('broker') ? QS.get('broker').split(',') : ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt', 'wss://mqtt.eclipseprojects.io:443/mqtt', 'wss://test.mosquitto.org:8081'];
 const MQTT_LIBS = QS.get('lib') ? [QS.get('lib')] : ['https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js', 'https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js'];
-const VERSION = 3;
+const VERSION = 4;
 let bus = null, beat = null, retryTimer = null, helloTimer = null, lastHost = 0;
 const lastSeen = {};
 function loadScript(src) {
@@ -708,6 +725,8 @@ function renderGame() {
 
   const pool = poolFor(len, room.repeat);
   const cands = game.mine.length ? candidatesFor(pool, game.mine) : [];
+  $('bloc-open').hidden = view !== 'su';
+  $('bloc-open').textContent = game.bloc.length ? `Bloc (${game.bloc.length})` : 'Bloc';
   if (view === 'su') {
     $('h-title').textContent = `Mis intentos al número de ${nameOf(tgt)}`;
     $('h-info').textContent = settings.help && game.mine.length && room.phase === 'play' ? (cands.length === 1 ? 'queda 1' : `quedan ${cands.length}`) : '';
@@ -745,7 +764,8 @@ function renderGame() {
   } else {
     const myTurn = !room.turns || room.turn === me.cid;
     const hint = settings.help && cands.length ? (cands.length === 1 ? cands[0] : suggest(cands, len)) : '';
-    d.innerHTML = `<div class="dtitle">Tu intento ${hint && myTurn ? `<button type="button" class="link" data-a="hint" data-v="${hint}">Pista: prueba ${hint}</button>` : ''}</div><p class="alert">${esc(alertMsg)}</p>${keypadHtml(len, room.repeat)}
+    const toBloc = value.length === len ? '<button type="button" class="bloc-btn" data-a="tobloc">Al bloc</button>' : '';
+    d.innerHTML = `<div class="dtitle">Tu intento <span style="display:flex;gap:6px;align-items:center">${hint && myTurn && !toBloc ? `<button type="button" class="link" data-a="hint" data-v="${hint}">Pista: prueba ${hint}</button>` : ''}${toBloc}</span></div><p class="alert">${esc(alertMsg)}</p>${keypadHtml(len, room.repeat)}
       <div class="actions"><button type="button" data-a="del" aria-label="Borrar cifra" ${value ? '' : 'disabled'}>⌫</button><button type="button" class="primary" data-a="ask" ${value.length === len && myTurn ? '' : 'disabled'}>${myTurn ? `Preguntar a ${esc(nameOf(tgt))}` : 'Espera tu turno'}</button></div>`;
   }
 }
@@ -762,6 +782,7 @@ function action(a, el) {
   if (a === 'del') return typeKey('del');
   if (a === 'eye') { show = !show; return render(); }
   if (a === 'hint') { value = el.dataset.v; return render(); }
+  if (a === 'tobloc') { if (value.length === room.len && !game.bloc.includes(value)) game.bloc.push(value); value = ''; saveGame(); return render(); }
   if (a === 'start') return hostAct.start(false);
   if (a === 'flip') return hostAct.start(true);
   if (a === 'secret') {
@@ -871,6 +892,34 @@ $('m-lobby').onclick = () => { menu.close(); if (room.phase === 'play' || room.p
 $('m-reset').onclick = () => { menu.close(); dialog('cow', '¿Marcador a cero?', 'Se borran los puntos de todos.', 'Poner a cero', hostAct.reset); };
 $('m-leave').onclick = () => { menu.close(); dialog('cow', session.host ? '¿Cerrar la sala?' : '¿Salir de la sala?', session.host ? 'Los demás se quedarán sin sala.' : 'Podrás volver a entrar con el código.', 'Salir', leave); };
 $('dlg-close').onclick = () => $('dlg').close();
+
+// Bloc de notas
+const bloc = $('bloc');
+function renderBloc() {
+  $('bloc-list').innerHTML = game.bloc.length ? game.bloc.map((n, i) => `<li><span class="num">${esc(n)}</span><button type="button" class="primary" data-use="${i}">Usar</button><button type="button" data-del="${i}" aria-label="Borrar ${esc(n)}" style="width:44px;padding:0">×</button></li>`).join('')
+    : '<li class="empty">Aún no has apuntado ningún número.</li>';
+  $('bloc-in').maxLength = room.len;
+  $('bloc-in').placeholder = '•'.repeat(room.len);
+}
+$('bloc-open').onclick = () => { if (!game) return; renderBloc(); $('bloc-memo').value = game.memo || ''; $('bloc-alert').textContent = ''; bloc.showModal(); };
+$('bloc-close').onclick = () => bloc.close();
+bloc.addEventListener('close', render);
+$('bloc-memo').oninput = e => { game.memo = e.target.value; saveGame(); };
+$('bloc-in').oninput = e => { e.target.value = e.target.value.replace(/\D/g, '').slice(0, room.len); };
+const addBloc = () => {
+  const v = $('bloc-in').value;
+  if (v.length !== room.len) { $('bloc-alert').textContent = `Escribe ${room.len} cifras.`; return; }
+  if (!room.repeat && new Set(v).size !== v.length) { $('bloc-alert').textContent = 'En esta partida las cifras no se repiten.'; return; }
+  if (!game.bloc.includes(v)) game.bloc.push(v);
+  $('bloc-in').value = ''; $('bloc-alert').textContent = ''; saveGame(); renderBloc();
+};
+$('bloc-add').onclick = addBloc;
+$('bloc-in').addEventListener('keydown', e => { if (e.key === 'Enter') addBloc(); });
+$('bloc-list').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.use) { value = game.bloc[+b.dataset.use]; view = 'su'; alertMsg = ''; bloc.close(); }
+  else if (b.dataset.del) { game.bloc.splice(+b.dataset.del, 1); saveGame(); renderBloc(); }
+};
 
 // Arranque
 const qs = new URLSearchParams(location.search).get('sala');
